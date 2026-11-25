@@ -20,15 +20,18 @@ from openai.types.responses import Response, ResponseInputParam
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from witness_client import ExchangePending, RenderOptions, RenderRejected, RenderUnavailable, WitnessError
 
+from . import match as photo_match
 from . import patch, prompts
+from .powfix import fix_unary_pow
 from .budget import CREDIT_LIMIT, PRICING, SAFETY, Budget, worst_case
 from .fallback import fallback_module
 from .images import data_url, object_closeup, png_data_url, to_jpeg, view_sheet, zoomed_views
-from .orient import Renderer
 
 SOL = "gpt-6.1-sol"
 ASTRA = "gpt-6-astra"
 SELECT_EFFORT = "medium"
+GATE_EFFORT = "high"  # the step gate's effort
+GATE_MAX_OUTPUT = 16384
 GENERATE_MAX_OUTPUT = 32768
 SELECT_MAX_OUTPUT = 8192
 GARBAGE_PENALTY = 2.0
@@ -41,17 +44,19 @@ RENDER_WAITS = (5, 10, 20, 40, 60, 60)
 RENDER_TIMEOUT_RETRIES = 2
 RENDER_THROTTLE_RETRIES = 60  # HTTP 429 from a busy renderer: wait 2-10 s and send the same render again, up to ~10 min
 CHAIN_ROOM = 24
+OPTIONAL_ROOM = 12
 DRAFT_ID = 1
 REDRAFT_ID = 50
 REWRITE_BASE = 100
 REPAIR_OFFSET = 5000
 SELECT_ID = 9000
 FINAL_SELECT_ID = 9800
-TEXT_READ_ID = 9985  # TR: the text read-out before the drafts
+TEXT_READ_ID = 9985  # the text read-out before the drafts
 CHECK_ID = 9950
 CRITIQUE_ID = 9400
-JUDGE_MAX_OUTPUT = 4096
 JUDGE_DRAW = 0.7
+GATE_MATCH_W = 1.0  # weight of the pixel photo-match lift in the gate (penalty points per match unit)
+GATE_T = 0.0  # with a photo-match, the child stays if gap + GATE_MATCH_W * lift >= -GATE_T
 CHECK_SEVERITY = 5
 
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
@@ -297,8 +302,73 @@ def chain_wrapper(fill: float, outline_fit: bool = False) -> str:
 _EXPORT = re.compile(r"export\s+default\s+function\s*(?:[A-Za-z_$][\w$]*\s*)?\(")
 
 
+# A whole-object non-uniform scale in the model's module (see stretches_whole_object).
+_WS_ARG = r"([^,()]+(?:\([^()]*\))?[^,()]*)"
+_WS_FUNC = re.compile(r"function\s+(__asset\w*|generate)\s*\(\s*THREE\s*\)\s*\{")
+
+
+def _ws_body(text: str, start: int) -> str:
+    i = text.index("{", start)
+    depth = 0
+    for k in range(i, len(text)):
+        if text[k] == "{":
+            depth += 1
+        elif text[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[i:k + 1]
+    return text[i:]
+
+
+def _ws_writes(body: str, name: str) -> bool:
+    for m in re.finditer(r"\b" + re.escape(name) + r"\.scale\.set\(\s*" + _WS_ARG + r"\s*,\s*" + _WS_ARG + r"\s*,\s*" + _WS_ARG + r"\s*\)", body):
+        if len({x.strip() for x in m.group(1, 2, 3)}) > 1:
+            return True
+    for m in re.finditer(r"\b" + re.escape(name) + r"\.scale\.[xyz]\s*\*?=\s*([^;\n]+)", body):
+        try:
+            if float(m.group(1).strip()) != 1.0:
+                return True
+        except ValueError:
+            return True
+    return bool(re.search(r"\b" + re.escape(name) + r"\.scale\.multiply\w*\(", body))
+
+
+def stretches_whole_object(raw: str) -> bool:
+    """Whether the module scales the object it returns (or the single group added to it) non-uniformly."""
+    if not raw:
+        return False
+    funcs = [(m.group(1), m.start()) for m in _WS_FUNC.finditer(raw)]
+    at = next((s for n, s in funcs if n.startswith("__asset")), None)
+    if at is None:
+        at = next((s for n, s in funcs if n == "generate"), None)
+    if at is None:
+        return False
+    body = _ws_body(raw, at)
+    returns = re.findall(r"\breturn\s+([A-Za-z_$][\w$]*)\s*;", body)
+    if not returns:
+        return False
+    top = returns[-1]
+    if _ws_writes(body, top):
+        return True
+    adds = re.findall(r"\b" + re.escape(top) + r"\.add\(\s*([A-Za-z_$][\w$]*)\s*\)", body)
+    return len(adds) == 1 and _ws_writes(body, adds[0])
+
+
+def _nonuniform_scales(raw: str) -> int:
+    """Calls that scale an object or a geometry by different values along different axes (scale.set, .scale(...), scale.x/y/z)."""
+    n = 0
+    for m in re.finditer(r"\.scale(?:\.set)?\(\s*" + _WS_ARG + r"\s*,\s*" + _WS_ARG + r"\s*,\s*" + _WS_ARG + r"\s*\)", raw or ""):
+        n += len({x.strip() for x in m.group(1, 2, 3)}) > 1
+    n += len(re.findall(r"\.scale\.[xyz]\s*\*?=", raw or ""))
+    return n
+
+
 class ModelCalls(Protocol):
     def create(self, *, request_id: int = 0, **params: Unpack[ResponseCreateParamsBase]) -> Response: ...
+
+
+class Renderer(Protocol):
+    def render(self, source: str, options: RenderOptions) -> bytes: ...
 
 
 def grid_of(tiles: list[bytes], options: RenderOptions) -> bytes:
@@ -444,7 +514,7 @@ class Candidate:
     fixes: list[str] = field(default_factory=list)
     notes: str = ""
     shots: list[bytes] = field(default_factory=list)
-    uneven: bool = False  # the model's module scales the whole object unevenly (see uneven_scale)
+    gate_match: float | None = None  # pixel photo-match of the four judge views
 
 
 @dataclass
@@ -467,7 +537,7 @@ class Step:
     fallback: tuple[str, str] | None = None
     patch: bool = False
     info: tuple[str, ...] = ()
-    nudge: str = ""  # appended to the round's rewrite text (detail nudge; single-purpose material rounds)
+    nudge: str = ""  # appended to the rewrite request (metal / colour steps)
 
 
 @dataclass(frozen=True)
@@ -503,7 +573,36 @@ def extract_source(text: str) -> str | None:
     return text if _EXPORT.search(text) else None
 
 
+_EXP_OPERAND = r"(?:\d+(?:\.\d+)?|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[[^\[\]\n]*\])*(?:\([^()\n]*\))?|\([^()\n]*\))"
+_UNARY_POW = re.compile(r"-\s*(" + _EXP_OPERAND + r")\s*\*\*\s*(-?\s*" + _EXP_OPERAND + r")")
+_PREFIX_WORDS = ("return", "typeof", "case", "yield", "void", "in", "of", "else", "do")
+
+
+def exponent_safe(source: str) -> str:
+    """-x ** 2 is a syntax error in JavaScript (the models write it as in Python): wrap it as -(x ** 2). Only a minus that is unary
+    (after an operator, an opening bracket, a comma, a keyword or the line start) is touched, so valid code never changes."""
+    out, last = [], 0
+    for m in _UNARY_POW.finditer(source):
+        before = source[:m.start()].rstrip()
+        prev = before[-1:] if before else ""
+        word = re.search(r"[A-Za-z_$][\w$]*$", before)
+        if prev and (prev.isalnum() or prev in "_$)]}\"'`") and not (word and word.group(0) in _PREFIX_WORDS):
+            continue
+        out += [source[last:m.start()], f"-({m.group(1)} ** {m.group(2)})"]
+        last = m.end()
+    return "".join(out) + source[last:] if out else source
+
+def pow_safe(source: str) -> str:
+    """exponent_safe, then the token-level fix for the `-x ** y` forms the regex misses; the source as before on any error."""
+    source = exponent_safe(source)
+    try:
+        return fix_unary_pow(source)
+    except Exception:  # noqa: BLE001  the fix only inserts parentheses; never let it cost a module
+        return source
+
+
 def normalize(source: str, wrapper: str = WRAPPER) -> str:
+    source = pow_safe(source)
     match = _EXPORT.search(source)
     if match is None:
         return source
@@ -521,6 +620,10 @@ class Pipeline:
         self.renderer = PatientRenderer(renderer)
         self.budget = Budget()
         self.target = {"type": "input_image", "image_url": png_data_url(image), "detail": "high"}
+        try:
+            self._gate_photo = photo_match.photo_appearance(image)  # the photo's appearance, for the gate only (no calls)
+        except Exception:
+            self._gate_photo = None
         self.digest = hashlib.sha256(image).hexdigest()
         self.best_so_far: str | None = None
         self.wrapper = WRAPPER
@@ -576,7 +679,7 @@ class Pipeline:
             content += [{"type": "input_text", "text": f"CANDIDATE {label} FRONT VIEWS:"}, image(draft.front),
                         {"type": "input_text", "text": f"CANDIDATE {label} GRID:"}, image(draft.sides)]
         content.append({"type": "input_text", "text": prompts.CRITIQUE_USER})
-        reply = self.run_stage(pool, [Call(CRITIQUE_ID + offset, SOL, prompts.CRITIQUE_SYSTEM, content, "medium", SELECT_MAX_OUTPUT,
+        reply = self.run_stage(pool, [Call(CRITIQUE_ID + offset, SOL, prompts.CRITIQUE_SYSTEM, content, "high", 16384,
                                            text=prompts.critique_schema(labels))])[0]
         try:
             critique = json.loads(reply.output_text) if reply is not None else None
@@ -597,11 +700,12 @@ class Pipeline:
         model, effort = self.plan.merge_call
         cap = self.astra_cap if model == ASTRA else EFFORT_MAX_OUTPUT.get(effort, GENERATE_MAX_OUTPUT)
         views: list[dict[str, Any]] = []
+        for label, role in ((base, "BASE"), *((label, "OTHER") for label in others)):
+            views += [{"type": "input_text", "text": f"{role} MODULE (candidate {label}) FRONT VIEWS:"}, image(by[label].front),
+                      {"type": "input_text", "text": f"{role} MODULE (candidate {label}) GRID:"}, image(by[label].sides)]
         call = Call(CRITIQUE_ID + 10 + offset, model, self.instructions,
                     [{"type": "input_text", "text": text}, self.target, *self.closeup, *views], effort, cap)
         merged = self.modules(pool, [call], ["dm" if not offset else f"dm{offset // 20 + 1}"])[0]
-        if merged is not None and merged.uneven and not picked.uneven:  # uniform scale only
-            return picked
         return merged if merged is not None else picked
 
     def fit_rest(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
@@ -666,42 +770,17 @@ class Pipeline:
                 continue
         return found
 
-    def read_text(self, pool: ThreadPoolExecutor) -> str:
-        """TR: one Sol call that transcribes the photo's visible text; the block appended to the module-writing system text,
-        or "" when there is none or the reply cannot be read."""
-        call = Call(TEXT_READ_ID, SOL, prompts.TR_SYSTEM, [{"type": "input_text", "text": prompts.TR_USER}, self.target, *self.closeup],
-                    "high", 16384, text=prompts.tr_schema())  # 2048 left no room after reasoning on text-heavy photos
-        try:
-            reply = self.run_stage(pool, [call])[0]
-            items = json.loads(reply.output_text)["texts"] if reply is not None else []
-        except (ValueError, TypeError, KeyError, AttributeError):
-            return ""
-        lines = []
-        for item in items[:12]:
-            text = str(item.get("text", "")).strip()
-            if text and "illegible" not in text.lower() and not (text.startswith("[") and text.endswith("]")):
-                lines.append(f'- "{text}" on {item.get("where", "")}; colour: {item.get("colour", "")}; style: '
-                             f'{item.get("style", "")}; size: {item.get("size", "")}')
-        if not lines:
-            return ""
-        return ("\n\nVISIBLE TEXT IN THE PHOTO (read once from the photo, letter by letter): reproduce every item below exactly as "
-                "written here, letter by letter (keep unusual spellings), in the same place, colour, style and size, and keep all "
-                "of it in every version of the module; never drop text that another version had.\n" + "\n".join(lines))
-
     def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0) -> bool:
-        if len(parent.shots) < 2 or len(child.shots) < 2:
-            return False
-        if child.uneven and not parent.uneven:  # uniform scale only: the even parent stays
-            self.gate_notes = ""
+        if len(parent.shots) < 4 or len(child.shots) < 4:
             return False
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
         asks = ((parent.shots[0], child.shots[0], "slightly left of the front", True),
-                (child.shots[1], parent.shots[1], "slightly right of the front", False))
+                (child.shots[3], parent.shots[3], "the front, from slightly above", False))  # the judge's above view, not right
         calls = [Call(request_id + offset, SOL, prompts.JUDGE_SYSTEM, [
             {"type": "input_text", "text": "Reference image (target object):"}, self.target,
             {"type": "input_text", "text": "3D model 1:"}, image(first),
             {"type": "input_text", "text": "3D model 2:"}, image(second),
-            {"type": "input_text", "text": prompts.JUDGE_USER.format(angle_desc=angle)}], SELECT_EFFORT, JUDGE_MAX_OUTPUT,
+            {"type": "input_text", "text": prompts.JUDGE_USER.format(angle_desc=angle)}], GATE_EFFORT, GATE_MAX_OUTPUT,
             text=prompts.judge_schema()) for offset, (first, second, angle, _) in enumerate(asks)]
         gaps = []
         notes = []
@@ -713,9 +792,30 @@ class Pipeline:
                 continue
             gaps.append(one - two if parent_first else two - one)
             notes.append((f"from {angle}", parent_first, str(answer.get("issues", ""))))
-        kept = bool(gaps) and sum(gaps) / len(gaps) >= -JUDGE_DRAW
+        if not gaps:
+            kept = False
+        elif self._gate_photo is None:
+            kept = sum(gaps) / len(gaps) >= -JUDGE_DRAW  # no photo-match available: the plain rule
+        else:
+            lift = self._gate_match(child) - self._gate_match(parent)  # the free pixel photo-match score, no calls
+            kept = sum(gaps) / len(gaps) + GATE_MATCH_W * lift >= -GATE_T
         self.gate_notes = gate_notes(notes, kept)
         return kept
+
+    def _gate_match(self, candidate: Candidate) -> float:
+        """Mean pixel photo-match of the candidate's four judge views (0 when unavailable)."""
+        if self._gate_photo is None or len(candidate.shots) < 4:
+            return 0.0
+        if candidate.gate_match is None:
+            tiles = [Image.open(io.BytesIO(b)).convert("RGB") for b in candidate.shots[:4]]
+            w, h = tiles[0].size
+            sheet = Image.new("RGB", (2 * w, 2 * h), "white")
+            for k, t in enumerate(tiles):
+                sheet.paste(t, ((k % 2) * w, (k // 2) * h))
+            buffer = io.BytesIO()
+            sheet.save(buffer, "PNG")
+            candidate.gate_match = photo_match.grid_score(buffer.getvalue(), self._gate_photo)
+        return candidate.gate_match
 
     def fits(self, call: Call) -> bool:
         text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
@@ -806,8 +906,7 @@ class Pipeline:
         except RenderRejected as rejection:
             return source, rejection.detail_json
         candidate = Candidate(name, source, view_sheet(views), grid, raw, views)
-        candidate.shots = judge_shots(front)[:2]
-        candidate.uneven = uneven_scale(raw)
+        candidate.shots = judge_shots(front)  # all four judge views: the gate asks on left and above, the photo-match uses all
         return candidate
 
     def modules(self, pool: ThreadPoolExecutor, calls: list[Call], names: list[str],
@@ -918,6 +1017,28 @@ class Pipeline:
         return [candidate for _, candidate in sorted(enumerate(candidates), key=rank)[:keep]]
 
 
+    def read_text(self, pool: ThreadPoolExecutor) -> str:
+        """Text read-out: one Sol call that transcribes the photo's visible text; the block appended to the module-writing
+        system text, or "" when there is none or the reply cannot be read."""
+        call = Call(TEXT_READ_ID, SOL, prompts.TR_SYSTEM, [{"type": "input_text", "text": prompts.TR_USER}, self.target, *self.closeup],
+                    "high", 16384, text=prompts.tr_schema())
+        try:
+            reply = self.run_stage(pool, [call])[0]
+            items = json.loads(reply.output_text)["texts"] if reply is not None else []
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return ""
+        lines = []
+        for item in items[:12]:
+            text = str(item.get("text", "")).strip()
+            if text and "illegible" not in text.lower() and not (text.startswith("[") and text.endswith("]")):
+                lines.append(f'- "{text}" on {item.get("where", "")}; colour: {item.get("colour", "")}; style: '
+                             f'{item.get("style", "")}; size: {item.get("size", "")}')
+        if not lines:
+            return ""
+        return ("\n\nVISIBLE TEXT IN THE PHOTO (read once from the photo, letter by letter): reproduce every item below exactly as "
+                "written here, letter by letter (keep unusual spellings), in the same place, colour, style and size, and keep all "
+                "of it in every version of the module; never drop text that another version had.\n" + "\n".join(lines))
+
     def run_stages(self, plan: StagePlan) -> str:
         self.plan = plan
         self.renderer.cap = plan.render_cap
@@ -927,7 +1048,7 @@ class Pipeline:
         if closeup is not None:
             self.closeup = [{"type": "input_image", "image_url": data_url(closeup), "detail": "high"}]
         with ThreadPoolExecutor(max_workers=8, thread_name_prefix="miner404") as pool:
-            block = self.read_text(pool)  # TR: every module-writing call gets the photo's text, letter by letter
+            block = self.read_text(pool)  # every module-writing call gets the photo's text, letter by letter
             if block:
                 self.instructions = self.instructions + block
             routed = list(plan.steps)
@@ -952,21 +1073,11 @@ class Pipeline:
             steps = list(routed)
             survivors = self.run_steps(pool, survivors, routed, steps, 0, len(steps))
             winner = self.select(pool, survivors, set(), 1, FINAL_SELECT_ID)[0]
+            winner = self.unstretched(pool, winner)  # no non-uniform scale on the whole object in what is shipped
             self.best_so_far = winner.source
-            even = winner
-            while even.uneven and even.parent is not None:  # uniform scale only: the last even module in the lineage
-                even = even.parent
-            if not even.uneven:
-                winner = even
-            elif winner.raw:  # every module of the lineage scales the whole object unevenly: drop that scale
-                evened = even_scale(winner.raw)
-                if evened != winner.raw:
-                    outcome = self.render_module(winner.name + "e", self.wrap(evened), evened)
-                    if isinstance(outcome, Candidate) and not outcome.uneven:
-                        outcome.parent = winner.parent
-                        winner = outcome
-            self.best_so_far = winner.source
-            return self.fitted_last(winner, plan)
+            with self.renderer.reserving(OPTIONAL_ROOM):
+                source = self.fitted_last(winner, plan)
+            return source
 
     def run_steps(self, pool: ThreadPoolExecutor, survivors: list[Candidate], routed: list[Step], steps: list[Step],
                   start: int, stop: int) -> list[Candidate]:
@@ -981,6 +1092,26 @@ class Pipeline:
             self.best_so_far = survivors[0].source
         return survivors
 
+    def unstretched(self, pool: ThreadPoolExecutor, winner: Candidate) -> Candidate:
+        """The chosen module without a non-uniform scale on the whole object, its look unchanged: up to two rewrites that move
+        the proportions into the numbers defining the parts, else the latest module of its lineage without one."""
+        if not stretches_whole_object(winner.raw):
+            return winner
+        for request_id, text in ((9790, 'In this step change only how the proportions are made. The module scales the whole object, or the group that holds it, by different amounts along different axes. Remove that scale and build the same proportions into the parts by changing the numbers that define them: the size arguments of each geometry (widths, heights, depths, radii, lengths), the points of profiles, shapes and paths, and the positions of the parts. Do not move the stretch into another scale: no scale.set, scale.x, scale.y, scale.z or geometry.scale with different values along different axes for this. Keep every other part, color and material as it is.'), (9791, "This step has one job. The module stretches the whole object, or the group that holds all of it, with a scale that differs between the axes (a scale.set with unequal values, or a scale.x, scale.y or scale.z set on that object). Remove that scale and give the object the same final proportions through the parts themselves:\n1. Work out the factor the stretch applies along X, along Y and along Z.\n2. Change every part's own size parameters by those factors: widths, heights and depths, radii and lengths, profile and path points, extrusion depths.\n3. Move every part by the same factors: multiply each position along X, Y and Z, nested groups and instances included.\n4. For a rotated part, apply the factors along the object's axes, not along the part's own axes.\n5. Use no scale call with different values along different axes for this, on any object or geometry.\nThen check the renders against the target: the overall width, height and depth must match it as before. Keep every color, material, texture, count and detail, and the structure of the code, exactly as they are; change only the numbers this needs.")):
+            call = self.rewrite_call(request_id, SOL, "xhigh", winner, "", " " + text)
+            text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
+            images = sum(1 for c in call.content if c["type"] == "input_image")
+            if not self.budget.allows([worst_case(call.model, text_chars, images, call.max_output_tokens)], keep_calls=2):
+                break  # the end reserve is released for these calls, 2 calls kept
+            fixed = self.modules(pool, [call], [f"fx{request_id}"])[0]
+            if fixed is not None and not stretches_whole_object(fixed.raw) and _nonuniform_scales(fixed.raw) <= _nonuniform_scales(winner.raw):
+                fixed.parent = winner.parent
+                return fixed
+        clean = winner.parent
+        while clean is not None and stretches_whole_object(clean.raw):
+            clean = clean.parent
+        return clean if clean is not None else winner
+
     def fitted_last(self, winner: Candidate, plan: StagePlan) -> str:
         if not winner.raw:
             return winner.source
@@ -994,7 +1125,6 @@ class Pipeline:
 
     def drafts_kept(self, pool: ThreadPoolExecutor, drafts: list[Candidate], plan: StagePlan) -> list[Candidate]:
         ordered = self.select(pool, drafts, set(), len(drafts) - 1 if len(drafts) > plan.draft_keep else plan.draft_keep, SELECT_ID)
-        ordered = [d for d in ordered if not d.uneven] + [d for d in ordered if d.uneven]  # uniform scale only: even drafts first
         if len(drafts) <= plan.draft_keep:
             return ordered
         kept, starts = [], set()
@@ -1014,7 +1144,7 @@ class Pipeline:
             focus = step.focus[position % len(step.focus)] if step.focus else ""
             for number, (model, effort) in enumerate(step.rewrites):
                 request_id = REWRITE_BASE * (index + 1) + 10 * position + number
-                extra = step.nudge + (self.gate_notes if "gate" in step.info else "")
+                extra = (self.gate_notes if "gate" in step.info else "") + step.nudge  # notes, then the step's own line
                 call = self.rewrite_call(request_id, model, effort, parent, focus, extra, step.patch)
                 if step.fallback and not self.fits(call):
                     call = self.rewrite_call(request_id, *step.fallback, parent, focus, extra, step.patch)
@@ -1064,136 +1194,6 @@ MODULE_GROWTH = 1.15
 MODULE_CHARS_PER_TOKEN = 2.85
 PATCH_FLOOR = 0.4
 PATCH_PRIOR = 0.6
-
-
-def uneven_scale(raw: str) -> bool:
-    """Whether the model's module scales the whole object unevenly: a scale with unequal axes on the returned group or on
-    the chain of groups that holds the whole object (each the only child of the one before). Children are read from the body
-    of generate() only, so a helper function that names its own parameter like the returned group cannot hide the chain."""
-    if not raw:
-        return False
-    top = "root"
-    scope = raw
-    start = raw.find("export default function")
-    if start >= 0 and raw.find("{", start) >= 0:
-        opened = raw.find("{", start)
-        depth, end = 0, len(raw)
-        for at in range(opened, len(raw)):  # the body of generate(): braces matched (strings with braces are rare here)
-            if raw[at] == "{":
-                depth += 1
-            elif raw[at] == "}":
-                depth -= 1
-                if depth == 0:
-                    end = at
-                    break
-        scope = raw[opened:end]
-        returned = re.findall(r"\breturn\s+([A-Za-z_$][\w$]*)\s*;", scope)
-        top = returned[-1] if returned else top
-    kids: dict[str, list[str]] = {}
-    for parent, args in re.findall(r"\b([A-Za-z_$][\w$]*)\.add\(([^()]*(?:\([^()]*\)[^()]*)*)\)", scope):
-        for arg in args.split(","):
-            arg = arg.strip()
-            kids.setdefault(parent, []).append(arg if re.fullmatch(r"[A-Za-z_$][\w$]*", arg) else "<expr>")
-    chain, name = [top], top
-    while len(kids.get(name, [])) == 1 and kids[name][0] != "<expr>" and len(chain) < 6:
-        name = kids[name][0]
-        chain.append(name)
-    for name in chain:
-        n = re.escape(name)
-        if re.search(rf"\b{n}\.scale\.[xyz]\s*=(?!=)", raw):
-            return True  # one axis set on its own is uneven unless all three are set to the same number
-        for args in re.findall(rf"\b{n}\.scale\.set\(([^()]*)\)", raw):
-            values = [a.strip() for a in args.split(",")]
-            if len(values) == 3 and len(set(values)) > 1:
-                return True
-    return False
-
-def even_scale(raw: str) -> str:
-    """The model's module with the unequal-axis scales removed from the whole-object chain (the groups uneven_scale checks),
-    for the rare lineage in which every module scales the whole object unevenly. Each part keeps its own geometry; the
-    wrapper's fit sizes the result uniformly."""
-    if not raw or not uneven_scale(raw):
-        return raw
-    top = "root"
-    scope = raw
-    start = raw.find("export default function")
-    if start >= 0 and raw.find("{", start) >= 0:
-        opened = raw.find("{", start)
-        depth, end = 0, len(raw)
-        for at in range(opened, len(raw)):
-            if raw[at] == "{":
-                depth += 1
-            elif raw[at] == "}":
-                depth -= 1
-                if depth == 0:
-                    end = at
-                    break
-        scope = raw[opened:end]
-        returned = re.findall(r"\breturn\s+([A-Za-z_$][\w$]*)\s*;", scope)
-        top = returned[-1] if returned else top
-    kids: dict[str, list[str]] = {}
-    for parent, args in re.findall(r"\b([A-Za-z_$][\w$]*)\.add\(([^()]*(?:\([^()]*\)[^()]*)*)\)", scope):
-        for arg in args.split(","):
-            arg = arg.strip()
-            kids.setdefault(parent, []).append(arg if re.fullmatch(r"[A-Za-z_$][\w$]*", arg) else "<expr>")
-    chain, name = [top], top
-    while len(kids.get(name, [])) == 1 and kids[name][0] != "<expr>" and len(chain) < 6:
-        name = kids[name][0]
-        chain.append(name)
-    out = raw
-    for name in chain:
-        n = re.escape(name)
-        out = re.sub(rf"\b{n}\.scale\.[xyz]\s*=(?!=)[^;\n]*;?", "", out)
-
-        def drop(m: re.Match) -> str:
-            values = [a.strip() for a in m.group(1).split(",")]
-            return "" if len(values) == 3 and len(set(values)) > 1 else m.group(0)
-        out = re.sub(rf"\b{n}\.scale\.set\(([^()]*)\)\s*;?", drop, out)
-    return out
-
-
-def even_scale(raw: str) -> str:
-    """The model's module with the unequal-axis scales removed from the whole-object chain (the groups uneven_scale checks),
-    for the rare lineage in which every module scales the whole object unevenly. Each part keeps its own geometry; the
-    wrapper's fit sizes the result uniformly."""
-    if not raw or not uneven_scale(raw):
-        return raw
-    top = "root"
-    scope = raw
-    start = raw.find("export default function")
-    if start >= 0 and raw.find("{", start) >= 0:
-        opened = raw.find("{", start)
-        depth, end = 0, len(raw)
-        for at in range(opened, len(raw)):
-            if raw[at] == "{":
-                depth += 1
-            elif raw[at] == "}":
-                depth -= 1
-                if depth == 0:
-                    end = at
-                    break
-        scope = raw[opened:end]
-        returned = re.findall(r"\breturn\s+([A-Za-z_$][\w$]*)\s*;", scope)
-        top = returned[-1] if returned else top
-    kids: dict[str, list[str]] = {}
-    for parent, args in re.findall(r"\b([A-Za-z_$][\w$]*)\.add\(([^()]*(?:\([^()]*\)[^()]*)*)\)", scope):
-        for arg in args.split(","):
-            arg = arg.strip()
-            kids.setdefault(parent, []).append(arg if re.fullmatch(r"[A-Za-z_$][\w$]*", arg) else "<expr>")
-    chain, name = [top], top
-    while len(kids.get(name, [])) == 1 and kids[name][0] != "<expr>" and len(chain) < 6:
-        name = kids[name][0]
-        chain.append(name)
-    out = raw
-    for name in chain:
-        n = re.escape(name)
-        out = re.sub(rf"\b{n}\.scale\.[xyz]\s*=(?!=)[^;\n]*;?", "", out)
-
-        def drop(m: re.Match) -> str:
-            values = [a.strip() for a in m.group(1).split(",")]
-            return "" if len(values) == 3 and len(set(values)) > 1 else m.group(0)
-        out = re.sub(rf"\b{n}\.scale\.set\(([^()]*)\)\s*;?", drop, out)
-    return out
 
 
 def judge_shots(front: bytes) -> list[bytes]:
