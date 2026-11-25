@@ -39,6 +39,7 @@ PARENT_MARGIN = 0.25
 JOIN_ATTEMPTS = 6
 RENDER_WAITS = (5, 10, 20, 40, 60, 60)
 RENDER_TIMEOUT_RETRIES = 2
+RENDER_THROTTLE_RETRIES = 60  # HTTP 429 from a busy renderer: wait 2-10 s and send the same render again, up to ~10 min
 CHAIN_ROOM = 24
 DRAFT_ID = 1
 REDRAFT_ID = 50
@@ -364,6 +365,7 @@ class PatientRenderer:
     def _patient(self, source: str, options: RenderOptions) -> bytes:
         waits = iter(RENDER_WAITS)
         timeouts = 0
+        throttled = 0
         busy = 2
         while True:
             try:
@@ -382,8 +384,13 @@ class PatientRenderer:
                     time.sleep(busy)
                     busy = min(busy * 2, 10)
                     continue
-                if getattr(response, "status_code", None) == 429:
-                    raise
+                if getattr(response, "status_code", None) == 429:  # rate limited: the same render later, never a rejection
+                    throttled += 1
+                    if throttled > RENDER_THROTTLE_RETRIES:
+                        raise
+                    time.sleep(busy)
+                    busy = min(busy * 2, 10)
+                    continue
                 wait = next(waits, None)
                 if wait is None:
                     raise
@@ -391,7 +398,15 @@ class PatientRenderer:
             except (ExchangePending, WitnessError):
                 raise
             except Exception as error:  # a gateway that gave up on a slow preview render (HTTP 500, 502 or 504 from the Pod)
-                if getattr(getattr(error, "response", None), "status_code", None) not in self.gateway_codes:
+                status = getattr(getattr(error, "response", None), "status_code", None)
+                if status == 429:  # rate limited: the same render later, never a rejection
+                    throttled += 1
+                    if throttled > RENDER_THROTTLE_RETRIES:
+                        raise
+                    time.sleep(busy)
+                    busy = min(busy * 2, 10)
+                    continue
+                if status not in self.gateway_codes:
                     raise
                 timeouts += 1
                 if timeouts > RENDER_TIMEOUT_RETRIES:
