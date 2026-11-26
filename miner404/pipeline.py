@@ -551,6 +551,7 @@ class StagePlan:
     merge_others: int = 2
     merge_rounds: int = 1
     render_cap: int = 0
+    merge_stack: bool = False  # the draft merge in two draws and a merge of the two (merged_stack)
 
 
 @dataclass
@@ -705,8 +706,49 @@ class Pipeline:
                       {"type": "input_text", "text": f"{role} MODULE (candidate {label}) GRID:"}, image(by[label].sides)]
         call = Call(CRITIQUE_ID + 10 + offset, model, self.instructions,
                     [{"type": "input_text", "text": text}, self.target, *self.closeup, *views], effort, cap)
+        if self.plan.merge_stack and not offset:
+            return self.merged_stack(pool, call, picked)
         merged = self.modules(pool, [call], ["dm" if not offset else f"dm{offset // 20 + 1}"])[0]
         return merged if merged is not None else picked
+
+    def merged_stack(self, pool: ThreadPoolExecutor, call: Call, picked: Candidate) -> Candidate:
+        """Stack2: the draft merge in two independent draws; a Sol-high critique of the two merges and one merge of them,
+        shown their code, notes and renders. Falls back to one draw, then to the pick."""
+        twin = Call(CRITIQUE_ID + 15, call.model, call.instructions, list(call.content), call.effort, call.max_output_tokens)
+        a, b = self.modules(pool, [call, twin], ["dm", "dmb"])
+        if a is None or b is None:
+            return a or b or picked
+        pair = {"A": a, "B": b}
+        image = lambda shot: {"type": "input_image", "image_url": data_url(shot), "detail": "high"}
+        content: list[dict[str, Any]] = [{"type": "input_text", "text": "TARGET:"}, self.target, *self.closeup]
+        for label, d in pair.items():
+            content += [{"type": "input_text", "text": f"CANDIDATE {label} FRONT VIEWS:"}, image(d.front),
+                        {"type": "input_text", "text": f"CANDIDATE {label} GRID:"}, image(d.sides)]
+        content.append({"type": "input_text", "text": prompts.CRITIQUE_USER})
+        reply = self.run_stage(pool, [Call(CRITIQUE_ID + 40, SOL, prompts.CRITIQUE_SYSTEM, content, "high", 16384,
+                                           text=prompts.critique_schema(list(pair)))])[0]
+        try:
+            critique = json.loads(reply.output_text) if reply is not None else None
+            notes = {entry["label"]: entry for entry in critique["candidates"] if entry.get("label") in pair}
+            base = critique["base"] if critique.get("base") in pair else "A"
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return a
+        other = "B" if base == "A" else "A"
+
+        def block(label: str, role: str) -> str:
+            note = notes.get(label, {})
+            return (f"{role} MODULE (candidate {label})\nStrengths: " + "; ".join(note.get("strengths", [])) + "\nWeaknesses: "
+                    + "; ".join(note.get("weaknesses", [])) + f"\n```javascript\n{pair[label].raw}\n```")
+
+        shown: list[dict[str, Any]] = []
+        for label, role in ((base, "BASE"), (other, "OTHER")):
+            shown += [{"type": "input_text", "text": f"{role} MODULE (candidate {label}) FRONT VIEWS:"}, image(pair[label].front),
+                      {"type": "input_text", "text": f"{role} MODULE (candidate {label}) GRID:"}, image(pair[label].sides)]
+        text = prompts.MERGE_PICK + "\n\n" + block(base, "BASE") + "\n\n" + block(other, "OTHER")
+        final = Call(CRITIQUE_ID + 50, call.model, self.instructions,
+                     [{"type": "input_text", "text": text}, self.target, *self.closeup, *shown], call.effort, call.max_output_tokens)
+        merged = self.modules(pool, [final], ["dms"])[0]
+        return merged if merged is not None else pair[base]
 
     def fit_rest(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
         rest = list(base[index:])
